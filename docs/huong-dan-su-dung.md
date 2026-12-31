@@ -44,7 +44,7 @@ Nhà cung cấp không có trong danh sách: chọn `custom`, rồi tự nhập 
 ## 4. Kiểm tra và khởi động
 
 1. Mở tab **Dashboard**, chọn model rồi bấm **Test Provider**. App gửi một yêu cầu rất ngắn, có thể bị tính phí rất nhỏ. Kết quả đúng có dạng `deepseek works: ...`.
-2. Bấm **Start Proxy**. Trạng thái chuyển thành **Running**.
+2. Bấm **Start Proxy**. Trạng thái chuyển thành **Running**. Lần đầu app hỏi có cho máy khác dùng không: chọn **Yes** nếu cần (xem mục 6), **No** nếu chỉ dùng trên máy này.
 3. Bấm **Copy Client Configuration** để chép các giá trị cho Cline.
 
 Giữ app mở khi dùng Cline. Đóng cửa sổ là proxy dừng. Mỗi lần mở lại app, bạn cần bấm **Start Proxy**.
@@ -78,11 +78,30 @@ Tên các ô có thể khác đôi chút tùy phiên bản Cline.
 
 ## 6. Dùng Cline trên máy khác
 
-Mặc định app chỉ nhận kết nối từ chính máy này. Để dùng từ máy khác, bạn cần Cloudflare Tunnel của riêng mình:
+Mặc định app chỉ nhận kết nối từ chính máy này. Máy khác dùng được qua Cloudflare Tunnel; máy đó chỉ cần Cline.
+
+### Cách nhanh: tunnel miễn phí
+
+Không cần tài khoản hay tên miền.
+
+1. Tab **Dashboard** → **Start Proxy**. Lần đầu app hỏi có mở tunnel không: chọn **Yes**. App nhớ lựa chọn này và tải thêm `cloudflared` (54 MB) của Cloudflare.
+2. Chờ khoảng nửa phút. Khi hiện **Remote access: ON at https://...trycloudflare.com/v1**, bấm **Copy Remote Configuration**.
+3. Nhập các giá trị đó vào Cline ở máy kia.
+
+Cần nhớ:
+
+- **Địa chỉ đổi mỗi lần mở tunnel.** Khi đó sửa **Base URL** trong Cline ở máy kia.
+- **Client key là lớp bảo vệ duy nhất.** Dùng xong thì bấm **Stop Proxy** hoặc đóng app, tunnel sẽ đóng theo. Muốn chỉ dùng trên máy này: bỏ dấu tick ở Dashboard.
+- Máy này phải bật, không ở chế độ Sleep, và app đang mở.
+- Cloudflare chỉ dành loại này cho thử nghiệm và ghi rằng không hỗ trợ streaming. Khi chúng tôi thử (12/2026) thì streaming vẫn chạy. Nếu Cline đứng im, hãy dùng cách dưới.
+
+### Cách lâu dài: tunnel riêng
+
+Địa chỉ cố định và có thêm lớp bảo vệ Cloudflare Access, nhưng cần tài khoản Cloudflare và một tên miền.
 
 1. Làm theo [hướng dẫn Cloudflare Tunnel](cloudflare-tunnel.md) (tiếng Anh). Trong app, mở nó bằng nút **Setup Guide** ở tab **Connections**.
-2. Bật **Turn On Remote Access…** và xác nhận.
-3. Bấm **Copy Remote Configuration**, rồi nhập vào Cline ở máy kia. Base URL lúc này là `https://<địa-chỉ-của-bạn>/v1`.
+2. Bấm **Turn On Remote Access…** và xác nhận.
+3. Bấm **Copy Remote Configuration**, rồi nhập vào Cline ở máy kia.
 4. Nếu dùng Cloudflare Access, thêm hai dòng ở mục **Custom Headers** của Cline: `CF-Access-Client-Id` và `CF-Access-Client-Secret`.
 
 ## 7. Các client khác

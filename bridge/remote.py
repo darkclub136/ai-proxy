@@ -1,13 +1,19 @@
 """Remote access through the user's own Cloudflare Tunnel.
 
-The bridge never starts or configures a tunnel. It refuses every request that came through one,
-until the user turns remote access on, and can require proof that Cloudflare Access let it in.
+The bridge refuses every request that came through a tunnel until the user turns remote access on, and
+can require proof that Cloudflare Access let it in. It opens a tunnel itself only when asked: a free,
+temporary one, with Cloudflare's own program.
 """
 
 import asyncio
+import hashlib
+import os
 import re
+import socket
 import time
 from collections import deque
+from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 import jwt
@@ -21,6 +27,10 @@ FORWARDED_HEADERS = {
     "cf-ray", "cf-connecting-ip", "cf-visitor", "cf-access-jwt-assertion", "cdn-loop", "forwarded",
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
 }
+# shortcut: a fixed version, so that its checksum can be fixed too; raise both when releasing this app
+CLOUDFLARED_URL = "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe"
+CLOUDFLARED_SHA256 = "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
+NAME_SERVER = ("kevin.ns.cloudflare.com", 53)  # one of those in charge of trycloudflare.com
 METRICS_PORTS = range(20241, 20246)  # where cloudflared puts its metrics by default
 
 
@@ -99,6 +109,53 @@ class AccessVerifier:
         except jwt.PyJWTError as exc:
             # Only the class name (such as ExpiredSignatureError): messages may quote the token.
             raise AccessDenied(f"The Cloudflare Access token is not valid ({type(exc).__name__}).") from None
+
+
+def get_cloudflared(folder: Path, cancelled: Callable[[], bool]) -> Path:
+    """Download Cloudflare's tunnel program once. Only the exact file named above is ever run."""
+    program = folder / "cloudflared.exe"
+    if program.exists():
+        with program.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() == CLOUDFLARED_SHA256:
+                return program
+    folder.mkdir(parents=True, exist_ok=True)
+    partial, digest = program.with_suffix(".part"), hashlib.sha256()
+    try:
+        with httpx.stream("GET", CLOUDFLARED_URL, follow_redirects=True, timeout=30) as response:
+            response.raise_for_status()
+            with partial.open("wb") as file:
+                for chunk in response.iter_bytes():
+                    if cancelled():
+                        raise InterruptedError
+                    digest.update(chunk)
+                    file.write(chunk)
+        if digest.hexdigest() != CLOUDFLARED_SHA256:
+            raise ValueError("The downloaded cloudflared is not the expected file, so it was deleted.")
+        os.replace(partial, program)
+    finally:
+        partial.unlink(missing_ok=True)
+    return program
+
+
+def wait_for_name(hostname: str, cancelled: Callable[[], bool], patience: float = 60) -> None:
+    """Wait until a new tunnel address exists, which takes 5 to 25 seconds.
+
+    Cloudflare's own name server is asked, because any other one remembers a "does not exist" for a minute.
+    If it cannot be asked, this gives up quietly after `patience` seconds; by then the address should work.
+    """
+    name = b"".join(bytes([len(part)]) + part.encode() for part in hostname.split("."))
+    query = b"\x12\x34" + bytes(3) + b"\1" + bytes(6) + name + b"\0" + b"\0\1" + b"\0\1"  # one question: type A
+    end = time.monotonic() + patience
+    while time.monotonic() < end and not cancelled():
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(2)
+                sock.sendto(query, NAME_SERVER)
+                if int.from_bytes(sock.recv(4096)[6:8]) > 0:  # the number of answers
+                    return
+        except OSError:
+            pass
+        time.sleep(0.5)
 
 
 async def tunnel_status() -> str:

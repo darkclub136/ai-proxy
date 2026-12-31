@@ -1,7 +1,10 @@
 """Remote access: what gets in through a tunnel, and what does not."""
 
 import asyncio
+import hashlib
 import json
+import socket
+import threading
 import time
 
 import httpx
@@ -229,3 +232,51 @@ def test_public_status(answer, expected):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: answer)) as client:
             return await remote.public_status(HOST, client)
     assert expected in asyncio.run(check())
+
+
+def test_cloudflared_is_downloaded_once_and_only_run_if_genuine(monkeypatch, tmp_path):
+    app, calls = FastAPI(), []
+
+    @app.get("/file")
+    def file():
+        calls.append(1)
+        return PlainTextResponse("genuine" if len(calls) > 1 else "tampered")
+
+    with running(app) as url:
+        monkeypatch.setattr(remote, "CLOUDFLARED_URL", f"{url}/file")
+        monkeypatch.setattr(remote, "CLOUDFLARED_SHA256", hashlib.sha256(b"genuine").hexdigest())
+        folder = tmp_path / "new"
+        with pytest.raises(ValueError, match="not the expected file"):
+            remote.get_cloudflared(folder, lambda: False)
+        assert not list(folder.iterdir())
+        with pytest.raises(InterruptedError):
+            remote.get_cloudflared(folder, lambda: True)
+        assert not list(folder.iterdir())
+        program = remote.get_cloudflared(folder, lambda: False)
+        assert program.read_bytes() == b"genuine" and len(calls) == 3
+        assert remote.get_cloudflared(folder, lambda: False) == program and len(calls) == 3
+        program.write_bytes(b"replaced by something else")
+        remote.get_cloudflared(folder, lambda: False)
+        assert program.read_bytes() == b"genuine" and len(calls) == 4
+
+
+def test_waits_until_the_name_server_knows_the_address(monkeypatch):
+    questions = []
+
+    def name_server():
+        while len(questions) < 3:
+            question, sender = sock.recvfrom(512)
+            questions.append(question)
+            answers = b"\0\1" if len(questions) == 3 else b"\0\0"
+            sock.sendto(question[:6] + answers + question[8:], sender)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(remote, "NAME_SERVER", sock.getsockname())
+        threading.Thread(target=name_server, daemon=True).start()
+        remote.wait_for_name("a-b.trycloudflare.com", lambda: False, patience=20)
+    assert len(questions) == 3 and b"\x03a-b\x0dtrycloudflare\x03com\0" in questions[0]
+
+    started = time.monotonic()
+    remote.wait_for_name("a.example", lambda: True)
+    assert time.monotonic() - started < 1

@@ -1,7 +1,9 @@
 """Windows desktop app."""
 
 import asyncio
+import re
 import socket
+import subprocess
 import threading
 from pathlib import Path
 
@@ -18,10 +20,10 @@ from PySide6.QtWidgets import (
 )
 
 from .config import (
-    CLIENT_KEY, PRESETS, Config, Provider, Remote, Route, delete_secret, get_secret, load_config, load_provider_keys,
-    new_client_key, provider_key_name, save_config, set_secret,
+    APP_FOLDER, CLIENT_KEY, PRESETS, Config, Provider, Remote, Route, delete_secret, get_secret, load_config,
+    load_provider_keys, new_client_key, provider_key_name, save_config, set_secret,
 )
-from .remote import check_tunnel
+from .remote import check_tunnel, get_cloudflared, wait_for_name
 from .server import Record, create_app
 
 MAX_LOG_ROWS = 500
@@ -112,6 +114,73 @@ class ProxyServer(QObject):
         if self.running:
             self._server.should_exit = True
             self._thread.join(wait)
+
+
+class FreeTunnel(QObject):
+    """Runs cloudflared for a temporary trycloudflare.com address. Signals arrive in the UI thread."""
+
+    opened = Signal(str)  # the hostname
+    closed = Signal(str)  # what went wrong, or nothing
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.running = self.stopping = False
+        self._process = None
+        self._lock = threading.Lock()
+
+    def start(self, port: int):
+        self.running, self.stopping = True, False
+        threading.Thread(target=self._run, args=(port,), daemon=True).start()
+
+    def _run(self, port: int):
+        problem = ""
+        try:
+            program = get_cloudflared(APP_FOLDER, lambda: self.stopping)
+            with self._lock:  # so that stop() cannot fall between the check and the start
+                if self.stopping:
+                    return
+                self._process = subprocess.Popen(
+                    [program, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            problem = self._follow(self._process)
+        except InterruptedError:
+            pass
+        except httpx.HTTPError as exc:
+            problem = f"cloudflared could not be downloaded ({type(exc).__name__})."
+        except (OSError, ValueError) as exc:
+            problem = str(exc)
+        finally:
+            self.running = False
+            self.closed.emit("" if self.stopping else problem)
+
+    def _follow(self, process: subprocess.Popen) -> str:
+        host, connected, problem = "", False, "cloudflared stopped."
+        with process:
+            for line in process.stderr:  # until cloudflared ends
+                if not host and (match := re.search(r"https://((?!api\.)[a-z0-9-]+\.trycloudflare\.com)", line)):
+                    host = match[1]
+                if host and not connected and "Registered tunnel connection" in line:
+                    connected = True
+                    threading.Thread(target=self._announce, args=(process, host), daemon=True).start()
+                if " ERR " in line:
+                    problem = f"cloudflared stopped: {line.split(' ERR ', 1)[1].strip()[:200]}"
+        return problem
+
+    def _announce(self, process: subprocess.Popen, host: str):
+        def ended() -> bool:
+            return process.poll() is not None
+
+        wait_for_name(host, ended)
+        if not ended():
+            self.opened.emit(host)
+
+    def stop(self):
+        with self._lock:
+            self.stopping = True
+            if self._process:
+                self._process.terminate()
 
 
 async def try_model(config: Config, client_key: str, provider_keys: dict[str, str], model: str) -> str:
@@ -322,6 +391,10 @@ class MainWindow(QMainWindow):
         self.proxy = ProxyServer(self)
         self.proxy.stopped.connect(self.show_status)
         self.proxy.request_done.connect(self.add_record)
+        self.tunnel, self.tunnel_host, self.tunnel_problem = FreeTunnel(self), "", ""
+        self.tunnel.opened.connect(self.tunnel_opened)
+        self.tunnel.closed.connect(self.tunnel_closed)
+        self.proxy.stopped.connect(self.close_tunnel)
         self.test_done.connect(self.show_test_result)
         self.tunnel_checked.connect(self.show_tunnel_result)
 
@@ -357,8 +430,13 @@ class MainWindow(QMainWindow):
 
     def dashboard(self) -> QWidget:
         self.status, self.endpoint, self.remote_line = label(name="big"), label(), label()
-        self.endpoint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.start_button = button("&Start Proxy", self.start_proxy, "primary")
+        for text in (self.endpoint, self.remote_line):
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.remote_line.setWordWrap(True)
+        self.auto_tunnel = QCheckBox("Start Proxy also opens a &free tunnel, so that other computers can connect")
+        self.auto_tunnel.clicked.connect(self.auto_tunnel_clicked)
+        self.dashboard_copy = button("Copy &Remote Configuration", self.copy_remote_configuration)
+        self.start_button = button("&Start Proxy", self.start_all, "primary")
         self.stop_button = button("S&top Proxy", self.stop_proxy)
         card = QFrame(objectName="card")
         card_layout = QHBoxLayout(card)
@@ -385,9 +463,9 @@ class MainWindow(QMainWindow):
         self.test_button = button("Test &Provider", self.test_provider)
         self.test_result = label("Sends one very short request, which the provider may bill.", wrap=True)
         return self.page(
-            card, grid,
+            card, self.auto_tunnel, grid,
             row(button("Copy API &URL", lambda: self.copy(self.base_url, "API URL copied.")),
-                button("Copy &Client Configuration", self.copy_configuration), None),
+                button("Copy &Client Configuration", self.copy_configuration), self.dashboard_copy, None),
             row(self.test_model, self.test_button, None), self.test_result, None,
         )
 
@@ -435,7 +513,8 @@ class MainWindow(QMainWindow):
         self.remote_host = QLineEdit(placeholderText="ai.your-domain.com, from your own Cloudflare Tunnel")
         self.remote_team = QLineEdit(placeholderText="your-team, from your-team.cloudflareaccess.com")
         self.remote_aud = QLineEdit(placeholderText="Application Audience (AUD) tag of your Access application")
-        self.remote_button = button("", self.toggle_remote, "primary")
+        self.tunnel_button = button("", self.toggle_tunnel, "primary")
+        self.remote_button = button("", self.toggle_remote)
         self.remote_copy = button("Copy &Remote Configuration", self.copy_remote_configuration)
         self.check_button = button("Check &Tunnel", self.check_public_address)
         self.tunnel_result = label(wrap=True)
@@ -446,12 +525,13 @@ class MainWindow(QMainWindow):
         card = QFrame(objectName="card")
         layout = QVBoxLayout(card)
         layout.addWidget(self.remote_state)
-        layout.addWidget(label("Lets AI clients on other computers use the bridge through a Cloudflare Tunnel that you "
-                               "set up yourself.", wrap=True))
-        layout.addLayout(form)
-        layout.addLayout(row(self.remote_button, self.remote_copy, self.check_button,
-                             button("Setup &Guide", self.show_guide), None))
+        layout.addWidget(label("Lets AI clients on other computers use the bridge through a Cloudflare Tunnel. The free "
+                               "tunnel needs no account; its address changes each time you open it.", wrap=True))
+        layout.addLayout(row(self.tunnel_button, self.remote_copy, self.check_button, None))
         layout.addWidget(self.tunnel_result)
+        layout.addWidget(label("Or use your own tunnel, with a fixed address on your domain:", wrap=True))
+        layout.addLayout(form)
+        layout.addLayout(row(self.remote_button, button("Setup &Guide", self.show_guide), None))
         if remote := self.config.remote:
             self.remote_host.setText(remote.hostname)
             self.remote_team.setText(remote.access_team)
@@ -497,11 +577,21 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Settings not saved", str(exc))
             return False
         self.config, self.keys = config, load_provider_keys(config)
-        if self.proxy.running:
-            self.proxy.app.state.config = config
-            self.proxy.app.state.provider_keys = self.keys
+        self.hand_over()
         self.refresh()
         return True
+
+    @property
+    def live_config(self) -> Config:
+        """The saved settings, plus the free tunnel while it is open. That is never saved, so it cannot outlive the app."""
+        if not self.tunnel_host:
+            return self.config
+        return self.config.model_copy(update={"remote": Remote(enabled=True, hostname=self.tunnel_host)})
+
+    def hand_over(self):
+        if self.proxy.running:
+            self.proxy.app.state.config = self.live_config
+            self.proxy.app.state.provider_keys = self.keys
 
     def refresh(self):
         self.provider_table.fill(
@@ -528,22 +618,34 @@ class MainWindow(QMainWindow):
         return self.config.remote is not None and self.config.remote.enabled
 
     def show_remote(self):
-        on = self.remote_on
-        guard = "Cloudflare Access and the client key" if on and self.config.remote.access_team else "the client key only"
-        text = f"ON at https://{self.config.remote.hostname}/v1, protected by {guard}" if on else "off"
+        on, remote = self.remote_on, self.live_config.remote
+        guard = "Cloudflare Access and the client key" if remote and remote.access_team else "the client key only"
+        text = "off"
+        if on or self.tunnel_host:
+            text = f"ON at https://{remote.hostname}/v1, protected by {guard}"
+        elif self.tunnel.running:
+            text = "closing the free tunnel…" if self.tunnel.stopping else "opening a free tunnel, up to half a minute…"
+        elif self.tunnel_problem:
+            text = f"off. ⚠ {self.tunnel_problem}"
+        self.auto_tunnel.setChecked(bool(self.config.free_tunnel) and not on)
+        self.auto_tunnel.setEnabled(not on)  # an own tunnel is on instead
+        self.tunnel_button.setText("Close &Free Tunnel" if self.tunnel.running else "Open &Free Tunnel…")
+        self.tunnel_button.setEnabled(not on and not (self.tunnel.running and self.tunnel.stopping))
+        self.remote_button.setEnabled(not self.tunnel.running)  # one at a time: they are protected differently
         self.remote_line.setText(f"Remote access: {text}")
         self.remote_state.setText(f"Remote access: {text}")
         self.remote_button.setText("Turn &Off Remote Access" if on else "Turn &On Remote Access…")
-        self.remote_copy.setEnabled(on)
+        for copy in (self.remote_copy, self.dashboard_copy):
+            copy.setEnabled(on or bool(self.tunnel_host))
         for edit in (self.remote_host, self.remote_team, self.remote_aud):
-            edit.setEnabled(not on)  # changing the protection means turning it on, and confirming, again
+            edit.setEnabled(not on and not self.tunnel.running)  # changing the protection means turning it on, and confirming, again
 
     def show_status(self):
         running = self.proxy.running
         self.status.setText("● Running" if running else "○ Stopped")
         self.endpoint.setText(self.base_url)
         self.url_edit.setText(self.base_url)
-        self.start_button.setEnabled(not running)
+        self.start_button.setEnabled(not running and not self.tunnel.running)  # a closing tunnel cannot be reopened yet
         self.stop_button.setEnabled(running)
 
     def show_stats(self, provider: str | None = None):
@@ -574,9 +676,22 @@ class MainWindow(QMainWindow):
 
     # --- actions ---------------------------------------------------------------------------
 
+    def start_all(self):
+        if self.config.free_tunnel is None and not self.remote_on:
+            self.apply(free_tunnel=self.confirm_tunnel("Answer No to use the bridge on this computer only. The app "
+                                                       "remembers your answer; the Dashboard has a box to change it."))
+        self.start_proxy()
+        if self.proxy.running and self.config.free_tunnel and not self.remote_on:
+            self.open_tunnel()
+
+    def auto_tunnel_clicked(self, on: bool):
+        self.apply(free_tunnel=on and self.confirm_tunnel("From now on, Start Proxy opens it each time."))
+        if self.config.free_tunnel and self.proxy.running and not self.tunnel.running:
+            self.open_tunnel()
+
     def start_proxy(self):
         try:
-            self.proxy.start(self.config, self.client_key, self.keys)
+            self.proxy.start(self.live_config, self.client_key, self.keys)
         except OSError as exc:
             QMessageBox.critical(self, "Proxy not started", f"Port {self.config.port} cannot be used. Another program "
                                  f"may be using it; choose a different port in Settings.\n\n{exc}")
@@ -589,7 +704,57 @@ class MainWindow(QMainWindow):
         self.status.setText("Stopping…")
         self.proxy.stop()
 
+    def toggle_tunnel(self):
+        if self.tunnel.running:
+            self.close_tunnel()
+            return
+        if not self.config.free_tunnel and not self.confirm_tunnel():
+            return
+        if not self.proxy.running:
+            self.start_proxy()
+        if self.proxy.running:
+            self.open_tunnel()
+
+    def confirm_tunnel(self, note: str = "") -> bool:
+        return self.confirm(
+            "Open a free tunnel",
+            "Let other computers use the bridge, through a temporary public address?\n\n"
+            "WARNING: the client key is its only protection. Anyone who gets it can use your providers at your cost.\n\n"
+            "The app runs cloudflared, Cloudflare's own program, and downloads it the first time (54 MB). Cloudflare "
+            "offers these tunnels for testing, without any guarantee, under https://www.cloudflare.com/website-terms/\n\n"
+            f"The address works until you close the tunnel, stop the proxy or close the app. {note}",
+        )
+
+    def open_tunnel(self):
+        self.tunnel_problem = ""
+        self.tunnel_result.setText("Takes up to half a minute. The first time, cloudflared is downloaded too.")
+        self.tunnel.start(self.proxy.app.state.port)
+        self.show_remote()
+
+    def close_tunnel(self):
+        if self.tunnel.running:
+            self.tunnel_host = ""  # first refuse, then disconnect
+            self.hand_over()
+            self.tunnel.stop()
+            self.show_remote()
+
+    def tunnel_opened(self, hostname: str):
+        if self.tunnel.stopping or not self.tunnel.running:
+            return
+        self.tunnel_host = hostname
+        self.hand_over()
+        self.tunnel_result.setText("The tunnel is open. Copy Remote Configuration gives you the values for the other computer.")
+        self.show_remote()
+
+    def tunnel_closed(self, problem: str):
+        self.tunnel_host, self.tunnel_problem = "", problem
+        self.hand_over()
+        self.tunnel_result.setText(f"⚠ {problem}" if problem else "The free tunnel is closed.")
+        self.show_remote()
+        self.show_status()
+
     def closeEvent(self, event):
+        self.close_tunnel()
         self.proxy.stop(wait=5)
         event.accept()
 
@@ -611,7 +776,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def tab_opened(self, index: int):
-        if self.tabs.tabText(index) == "Connections" and self.check_button.isEnabled():
+        if self.tabs.tabText(index) == "Connections" and self.check_button.isEnabled() and not self.tunnel.running:
             self.start_tunnel_check()  # looks at this computer only
 
     def start_tunnel_check(self, hostname: str = ""):
@@ -620,7 +785,7 @@ class MainWindow(QMainWindow):
         self.in_background(check_tunnel(hostname), self.tunnel_checked)
 
     def check_public_address(self):
-        if remote := self.entered_remote():
+        if remote := self.live_config.remote if self.tunnel_host else self.entered_remote():
             self.start_tunnel_check(remote.hostname)
 
     def show_tunnel_result(self, text: str):
@@ -683,7 +848,7 @@ class MainWindow(QMainWindow):
         )
 
     def copy_remote_configuration(self):
-        remote, model = self.config.remote, self.test_model.currentText() or "<add a model first>"
+        remote, model = self.live_config.remote, self.test_model.currentText() or "<add a model first>"
         text = (f"Provider: OpenAI Compatible\nBase URL: https://{remote.hostname}/v1\n"
                 f"API Key: {self.client_key}\nModel: {model}\n")
         if remote.access_team:

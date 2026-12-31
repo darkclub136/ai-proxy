@@ -1,6 +1,25 @@
 # Remote access with Cloudflare Tunnel
 
-This lets an AI client on another computer use the bridge on your PC. It is optional and off by default. The bridge does not install, start or configure the tunnel; you do that in your own Cloudflare account.
+This lets an AI client on another computer use the bridge on your PC. It is optional and off by default. There are two ways:
+
+| | Free tunnel | Your own tunnel |
+|---|---|---|
+| Needs | nothing | a Cloudflare account and a domain in it |
+| Address | changes each time | fixed |
+| Protection | the client key only | Cloudflare Access and the client key |
+| Meant for | testing, no guarantee | lasting use |
+
+## The free tunnel
+
+Choose **Start Proxy** on the Dashboard. The first time, the app asks whether to open a free tunnel too, and remembers your answer; the box on the Dashboard changes it. The app downloads Cloudflare's program `cloudflared` the first time (54 MB, checked against a fixed checksum), and shows the address. **Copy Remote Configuration** then gives you the values for the other computer. This takes up to half a minute, because a new address must first become known on the internet.
+
+The tunnel closes when you choose **Close Free Tunnel**, stop the proxy or close the app. **Open Free Tunnel…** on the Connections tab opens it again.
+
+Cloudflare documents that these tunnels do not support streamed answers (SSE). In our test in December 2026 streaming did work, but that may change. If answers hang, use your own tunnel.
+
+## Your own tunnel
+
+The bridge does not set this one up; you do that in your Cloudflare account, as follows.
 
 ```
 AI client → HTTPS → Cloudflare Access → Cloudflare Tunnel → cloudflared on your PC → bridge (127.0.0.1)
@@ -10,7 +29,7 @@ You need a domain that is already in your Cloudflare account. If the PC or netwo
 
 Steps follow Cloudflare's documentation as of December 2026. Menu names may change.
 
-## 1. Create the tunnel
+### 1. Create the tunnel
 
 1. In the Cloudflare dashboard, open **Networking → Tunnels** and choose **Create a tunnel**.
 2. Give it a name, choose Windows, and run the install command it shows on the PC where the bridge runs. The command contains a secret token, so do not share it.
@@ -19,7 +38,7 @@ Steps follow Cloudflare's documentation as of December 2026. Menu names may chan
 
 The hostname is now public, but the bridge still refuses every request that comes through it.
 
-## 2. Protect it with Cloudflare Access
+### 2. Protect it with Cloudflare Access
 
 Strongly recommended: strangers are then stopped at Cloudflare, before they reach your PC.
 
@@ -29,7 +48,7 @@ Strongly recommended: strangers are then stopped at Cloudflare, before they reac
 4. Copy the application's **Application Audience (AUD) tag**.
 5. Keep the default token signing algorithm (RS256). The bridge does not accept ML-DSA-44.
 
-## 3. Turn it on in the bridge
+### 3. Turn it on in the bridge
 
 On the **Connections** tab:
 
@@ -41,7 +60,7 @@ On the **Connections** tab:
 
 You can leave both Access fields empty. The client key is then the only protection, and the app warns you before turning that on.
 
-## 4. Set up the AI client
+### 4. Set up the AI client
 
 **Copy Remote Configuration** gives you these values:
 

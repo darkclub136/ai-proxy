@@ -2,6 +2,7 @@
 
 import os
 import socket
+import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -36,7 +37,7 @@ def window(app, upstream, saved_keys, tmp_path):
     with socket.create_server(("127.0.0.1", 0)) as free:
         port = free.getsockname()[1]
     config = Config.model_validate({
-        "port": port,
+        "port": port, "free_tunnel": False,
         "providers": {"mock": {"base_url": upstream.url, "max_retries": 0}},
         "models": {"public": {"provider": "mock", "model": "real", "input_price": 1, "output_price": 1}},
     })
@@ -254,3 +255,116 @@ def test_guide_opens_and_settings_folder_is_created(window, monkeypatch, tmp_pat
     assert "Create the tunnel" in shown[0]
     window.path = tmp_path / "new" / "folder" / "config.json"
     assert window.apply() and load_config(window.path) == window.config
+
+
+FAKE_CLOUDFLARED = """
+import sys, time
+print("2026 ERR an earlier hiccup at https://api.trycloudflare.com/tunnel" if {fails} else "2026 INF hello", file=sys.stderr, flush=True)
+if {fails}: sys.exit(1)
+print("2026 INF |  https://free-tunnel.trycloudflare.com  |", file=sys.stderr, flush=True)
+print("2026 INF Registered tunnel connection", file=sys.stderr, flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.fixture
+def cloudflared(monkeypatch):
+    """A stand-in program. Returns the processes started and a switch that makes it fail."""
+    started, settings = [], {"fails": False}
+    real = ui.subprocess.Popen
+
+    def start(command, **options):
+        started.append((command, real([sys.executable, "-c", FAKE_CLOUDFLARED.format(**settings)], **options)))
+        return started[-1][1]
+
+    monkeypatch.setattr(ui, "get_cloudflared", lambda folder, cancelled: "cloudflared.exe")
+    monkeypatch.setattr(ui, "wait_for_name", lambda host, cancelled: None)
+    monkeypatch.setattr(ui.subprocess, "Popen", start)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    yield started, settings
+    for _, process in started:
+        process.kill()
+
+
+def test_free_tunnel_opens_only_after_a_yes_and_is_never_saved(window, cloudflared, monkeypatch):
+    started, _ = cloudflared
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+    window.tunnel_button.click()
+    assert not started and not window.proxy.running
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    window.tunnel_button.click()  # also starts the proxy
+    until(lambda: window.tunnel_host)
+    command, process = started[0]
+    assert command[-1] == f"http://127.0.0.1:{window.config.port}"
+    assert "ON at https://free-tunnel.trycloudflare.com/v1" in window.remote_line.text()
+    assert not window.remote_button.isEnabled()
+    assert ask_remotely(window).status_code == 200
+    window.copy_remote_configuration()
+    assert "https://free-tunnel.trycloudflare.com/v1" in QApplication.clipboard().text()
+    assert window.apply(requests_per_minute=50) and ask_remotely(window).status_code == 200
+    assert load_config(window.path).remote is None
+
+    window.tunnel_button.click()
+    assert ask_remotely(window).status_code == 403  # at once, even before cloudflared has ended
+    until(lambda: not window.tunnel.running and window.tunnel_button.isEnabled())
+    assert process.poll() is not None and window.remote_line.text().endswith("off")
+
+
+def test_stopping_the_proxy_closes_the_free_tunnel(window, cloudflared):
+    window.tunnel_button.click()
+    until(lambda: window.tunnel_host)
+    window.stop_proxy()
+    until(lambda: not window.tunnel.running and not window.proxy.running)
+    assert cloudflared[0][0][1].wait(5) is not None and not window.tunnel_host
+
+
+def test_a_failing_free_tunnel_is_explained(window, cloudflared):
+    cloudflared[1]["fails"] = True
+    window.tunnel_button.click()
+    until(lambda: "hiccup" in window.tunnel_result.text())
+    assert "off. ⚠" in window.remote_line.text() and window.tunnel_button.text() == "Open &Free Tunnel…"
+    assert ask_remotely(window).status_code == 403
+
+
+def test_free_tunnel_cannot_weaken_an_own_tunnel(window, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    fill_remote(window)
+    window.remote_button.click()
+    assert window.remote_on and not window.tunnel_button.isEnabled()
+
+
+def test_start_asks_once_then_always_opens_the_tunnel(window, cloudflared, monkeypatch):
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: asked.append(1) or QMessageBox.StandardButton.Yes)
+    window.apply(free_tunnel=None)
+    for _ in range(2):
+        window.start_button.click()
+        until(lambda: window.tunnel_host)
+        assert ask_remotely(window).status_code == 200 and window.dashboard_copy.isEnabled()
+        window.stop_button.click()
+        until(window.start_button.isEnabled)
+        assert not window.tunnel.running and not window.tunnel_host
+    assert len(asked) == 1 and load_config(window.path).free_tunnel is True
+
+
+def test_a_no_at_start_is_remembered_and_the_box_changes_it(window, cloudflared, monkeypatch):
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: answers.pop(0))
+    window.apply(free_tunnel=None)
+    window.start_button.click()
+    assert window.proxy.running and not window.tunnel.running and load_config(window.path).free_tunnel is False
+    window.auto_tunnel.click()  # refused
+    assert not window.auto_tunnel.isChecked() and not window.tunnel.running
+    window.auto_tunnel.click()  # accepted: opens at once, as the proxy already runs
+    until(lambda: window.tunnel_host)
+    window.auto_tunnel.click()
+    assert load_config(window.path).free_tunnel is False and not answers
+
+
+def test_start_leaves_an_own_tunnel_alone(window, cloudflared):
+    fill_remote(window)
+    window.remote_button.click()
+    window.apply(free_tunnel=True)
+    window.start_button.click()
+    assert window.proxy.running and not window.tunnel.running and not cloudflared[0]

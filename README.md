@@ -39,7 +39,7 @@ These values work on the same computer. For a client on another computer, see th
 
 ## Remote access
 
-Off by default. You can let clients on other computers in through your own Cloudflare Tunnel, protected by Cloudflare Access: see [docs/cloudflare-tunnel.md](docs/cloudflare-tunnel.md). Until you turn it on and confirm, the bridge refuses everything that arrives through a tunnel.
+Off by default. To let clients on other computers in, answer Yes when **Start Proxy** first asks about a free tunnel with a temporary address, or use your own Cloudflare Tunnel, protected by Cloudflare Access: see [docs/cloudflare-tunnel.md](docs/cloudflare-tunnel.md). Until you turn one of them on and confirm, the bridge refuses everything that arrives through a tunnel.
 
 ## Providers
 
@@ -81,6 +81,7 @@ The `.exe` stores its settings in `%APPDATA%\AI API Bridge\config.json`; a path 
 - `port`: the proxy always listens on `127.0.0.1`; only the port can change.
 - `max_request_bytes`: larger requests get a 413 error.
 - `requests_per_minute` (default 120): more than this gets a 429 error. Requests with a wrong key do not count.
+- `free_tunnel`: whether **Start Proxy** in the app also opens a free tunnel. `serve` ignores it.
 - `remote`: the settings from the Connections tab (`enabled`, `hostname`, `access_team`, `access_aud`).
 - `providers.<name>`
   - `type`: `openai` (default) or `anthropic`, the protocol the provider speaks.

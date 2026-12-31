@@ -11,6 +11,7 @@ import keyring
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 KEYRING_SERVICE = "ai-api-bridge"
+APP_FOLDER = Path(os.environ.get("APPDATA", Path.home()), "AI API Bridge")
 CLIENT_KEY = "client-key"
 
 
@@ -84,6 +85,7 @@ class Config(Strict):
     port: int = Field(8787, ge=1, le=65535)
     max_request_bytes: int = Field(20_000_000, gt=0)
     requests_per_minute: int = Field(120, ge=1)
+    free_tunnel: bool | None = None  # open one when the app starts the proxy; None: not asked yet
     remote: Remote | None = None
     providers: dict[str, Provider]
     models: dict[str, Route]
