@@ -1,0 +1,12 @@
+fastapi~=0.170.8
+httpx~=0.29.0
+keyring~=25.7
+pyjwt[crypto]~=2.15.1
+PySide6-Essentials~=6.12.1
+uvicorn~=0.58.0
+
+# tests
+pytest~=9.2
+
+# build.cmd
+pyinstaller~=6.22
