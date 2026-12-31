@@ -2,6 +2,8 @@
 
 A Windows app that gives AI clients (Roo Code, Cline, Continue) one local OpenAI-compatible endpoint in front of several AI providers. It only forwards API calls and never touches source code.
 
+Tiếng Việt: [hướng dẫn sử dụng, gồm cả Cline](docs/huong-dan-su-dung.md).
+
 ## Setup
 
 **With the `.exe`:** run `AI API Bridge.exe`. It needs Windows 10 or 11 and nothing else. See [Build the .exe](#build-the-exe).
